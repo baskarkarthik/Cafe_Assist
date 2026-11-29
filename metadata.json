@@ -1,0 +1,6 @@
+{
+  "name": "Zero-Waste Deal AI",
+  "description": "AI-powered platform helping cafés reduce food waste and helping customers discover discounted surplus food.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

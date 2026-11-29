@@ -1,0 +1,85 @@
+# Zero-Waste Deal AI — Cloud Build CI/CD Pipeline (Phase 6)
+# Trigger on push to main; runs tests + 16-case eval before deploying to Cloud Run.
+
+substitutions:
+  _REGION: asia-south1
+  _SERVICE_NAME: zero-waste-deal-ai
+  _AR_REPO: zero-waste-repo
+  _SQL_INSTANCE: zero-waste-pg
+  _DB_NAME: zerowaste
+  _DB_USER: zerowaste_app
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  # 1. Frontend typecheck, unit tests, and Vite production build check
+  - name: node:22-alpine
+    id: test-frontend
+    entrypoint: sh
+    args:
+      - -c
+      - |
+        npm ci
+        npx tsc --noEmit
+        node --experimental-strip-types --test src/lib/format.test.ts
+        npm run build
+
+  # 2. Backend pytest suite + 16-case Gemini guardrail & prompt-injection eval
+  - name: python:3.12-slim
+    id: test-backend
+    entrypoint: sh
+    args:
+      - -c
+      - |
+        pip install --no-cache-dir -r backend/requirements.txt
+        pytest -v backend/tests/test_safety_and_orders.py
+        python3 -m backend.tests.eval_gemini
+
+  # 3. Build multi-stage Cloud Run container image
+  - name: gcr.io/cloud-builders/docker
+    id: build-image
+    waitFor: ["test-frontend", "test-backend"]
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE_NAME}:${COMMIT_SHA}
+      - -t
+      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE_NAME}:latest
+      - .
+
+  # 4. Push image to Artifact Registry
+  - name: gcr.io/cloud-builders/docker
+    id: push-image
+    waitFor: ["build-image"]
+    args:
+      - push
+      - --all-tags
+      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE_NAME}
+
+  # 5. Deploy to Cloud Run with least-privilege runtime SA and scale-to-zero
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    id: deploy-cloud-run
+    waitFor: ["push-image"]
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE_NAME}
+      - --image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE_NAME}:${COMMIT_SHA}
+      - --region=${_REGION}
+      - --service-account=zero-waste-run-sa@${PROJECT_ID}.iam.gserviceaccount.com
+      - --allow-unauthenticated
+      - --port=8080
+      - --cpu=1
+      - --memory=512Mi
+      - --min-instances=0
+      - --max-instances=2
+      - --concurrency=40
+      - --add-cloudsql-instances=${PROJECT_ID}:${_REGION}:${_SQL_INSTANCE}
+      - --set-env-vars=GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GOOGLE_CLOUD_REGION=${_REGION},FIREBASE_PROJECT_ID=${PROJECT_ID},SQL_HOST=/cloudsql/${PROJECT_ID}:${_REGION}:${_SQL_INSTANCE},SQL_DB_NAME=${_DB_NAME},SQL_USER=${_DB_USER},GEMINI_MODEL=gemini-2.5-flash
+      - --set-secrets=GEMINI_API_KEY=gemini-api-key:latest,SQL_PASSWORD=zerowaste-db-password:latest
+
+images:
+  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE_NAME}:${COMMIT_SHA}
+  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE_NAME}:latest
